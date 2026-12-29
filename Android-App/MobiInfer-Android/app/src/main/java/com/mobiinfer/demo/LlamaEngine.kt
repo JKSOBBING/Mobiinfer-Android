@@ -179,6 +179,32 @@ class LlamaEngine private constructor(
 
         fun getActiveBackend(): RuntimeBackend = _activeBackend.value
 
+        internal fun routingCapabilities(): RuntimeCapabilities? =
+            runtimeCapabilities?.withLatestProfile(CapabilityProbeCoordinator.cachedProfile())
+
+        internal fun backendFor(modelId: String?): RuntimeBackend =
+            routingCapabilities()?.backendFor(modelId) ?: getActiveBackend()
+
+        internal fun installedVariant(model: ModelInfo): ModelInfo =
+            routingCapabilities()?.installedVariant(model) ?: model
+
+        private val weightScanLock = Any()
+
+        /** Called only from the engine or IO dispatcher. Model access on Main stays in memory. */
+        internal fun refreshInstalledWeights(context: Context) = synchronized(weightScanLock) {
+            val runtime = runtimeCapabilities ?: return@synchronized
+            val updated = runtime.withInstalledWeights { model ->
+                try {
+                    ModelStorage.isLoadCandidate(ModelDownloader.installedDirectory(context, model), model)
+                } catch (e: SecurityException) {
+                    false
+                } catch (e: java.io.IOException) {
+                    false
+                }
+            }
+            if (runtimeCapabilities === runtime) runtimeCapabilities = updated
+        }
+
         fun getActiveBackendDescription(): String = activeBackendDescription
 
         /** True on Hexagon v73/v75 devices constrained by the 32-bit HAP_mmap window. */
@@ -466,7 +492,7 @@ class LlamaEngine private constructor(
             backendProbed = _backendProbed.value,
             activeBackend = getActiveBackend(),
             temporaryFallback = temporaryBackendFallback,
-            modelsExistCheck = { model -> modelsExist(context, model) }
+            modelsExistCheck = { model -> modelsExist(context, installedVariant(model)) }
         )
         fun markModelSwitched(context: Context) = ModelPrefsStore.markModelSwitched(context)
         fun consumeModelSwitched(context: Context): Boolean = ModelPrefsStore.consumeModelSwitched(context)
@@ -601,7 +627,7 @@ class LlamaEngine private constructor(
             onProgress: (DownloadProgress) -> Unit
         ) {
             awaitBackendProbed()
-            val backend = getActiveBackend()
+            val backend = backendFor(modelId)
             val model = ModelInfo.findModelFor(modelId, backend)
                 ?: throw IllegalStateException("Model '$modelId' is not supported on backend $backend")
             ModelDownloader.downloadModels(context, model, onProgress = onProgress)
@@ -1044,7 +1070,9 @@ class LlamaEngine private constructor(
     private external fun nativeIsLowVmem(): Boolean
     private external fun setDmaPaceModeNative(mode: Int)
     private external fun getDmaPaceModeNative(): Int
-    private external fun load(modelPath: String, expertsPath: String?, memoryBudgetMb: Int, contextSize: Int): Int
+    private external fun load(
+        modelPath: String, expertsPath: String?, memoryBudgetMb: Int, contextSize: Int, requestedBackend: Int,
+    ): Int
     private external fun setImageTokenLimitsNative(minTokens: Int, maxTokens: Int)
     private external fun setElasticResizeEnabledNative(enabled: Boolean)
     // image_max_slice_nums: 1..9 (or -1 for model default).  See JNI for
@@ -1256,6 +1284,7 @@ class LlamaEngine private constructor(
                     imageSkels = RuntimeCapabilities.imageSkels(File(nativeLibDir)),
                     hyperOsDmaBufCapped = ModelPrefsStore.isXiaomiDevice(),
                 )
+                refreshInstalledWeights(context)
                 _activeBackend.value = probedBackend
                 _backendProbed.value = true
                 applyDefaultModelIfNeeded(context)
@@ -1342,7 +1371,8 @@ class LlamaEngine private constructor(
             check(!_nativeCallTimedOut) {
                 "A previous native call timed out. Restart the app before loading a model."
             }
-            modelInfo.requireActivation(context)
+            val plannedBackend = modelInfo.requireActivation(context)
+            val lowVmem = plannedBackend.isHexagonNpu && isLowVmemDevice()
             if (_state.value is LlamaState.Error && nativeLoaded) {
                 // Recover from a previous load or generation failure by tearing down
                 // any leftover native context/runtime before starting a fresh load.
@@ -1404,12 +1434,12 @@ class LlamaEngine private constructor(
                 loadedMemoryBudgetMb = effectiveBudgetMb
                 loadedRequestedContextSize = requestedContextSize
                 loadedContextSize = requestedContextSize
-                loadedKvPaged = PrefillProgress.usesPagedKvCache(requestedContextSize, isLowVmemDevice())
+                loadedKvPaged = PrefillProgress.usesPagedKvCache(requestedContextSize, lowVmem)
                 val visionPreset = getVisionResolutionPreset(context)
                 val (imageMinTok, imageMaxTok) = VisionResolutionPreset.resolveTokenLimits(
                     model = modelInfo,
                     preset = visionPreset,
-                    lowVmem = isLowVmemDevice(),
+                    lowVmem = lowVmem,
                 )
                 setImageTokenLimitsNative(imageMinTok, imageMaxTok)
                 visionPrefillCoordinator.recordAppliedTokenLimits(imageMinTok, imageMaxTok)
@@ -1421,7 +1451,7 @@ class LlamaEngine private constructor(
                 lastPressureTier = 0
                 preLoadMemAvailableMb = MessageDiagnosticsSnapshot.readProcMemAvailableMb()
                 withNativeTimeout("load model", LOAD_TIMEOUT_SECONDS) {
-                    load(pathToModel, expertsPath, effectiveBudgetMb, requestedContextSize)
+                    load(pathToModel, expertsPath, effectiveBudgetMb, requestedContextSize, plannedBackend.nativeLoadCode)
                 }.let {
                     if (it != 0) throw modelLoadFailure(AppError.LoadStage.MODEL, it, "Failed to load model (code: $it)${nativeErrorSuffix()}")
                 }
@@ -1488,7 +1518,7 @@ class LlamaEngine private constructor(
                 loadedContextSize = authoritativeContextSize
                 val authoritativeKvPaged = MemoryPressureController.parseKvPagedActiveFromStats(
                     statsJson = statsJson,
-                    fallback = PrefillProgress.usesPagedKvCache(authoritativeContextSize, isLowVmemDevice()),
+                    fallback = PrefillProgress.usesPagedKvCache(authoritativeContextSize, lowVmem),
                 )
                 if (authoritativeKvPaged != loadedKvPaged) {
                     Log.i(
@@ -1499,7 +1529,7 @@ class LlamaEngine private constructor(
                 }
                 loadedKvPaged = authoritativeKvPaged
                 val actualBackend = runCatchingNonCancellation { RuntimeBackend.fromNativeCode(nativeGetActiveBackend()) }
-                    .getOrDefault(getActiveBackend())
+                    .getOrDefault(plannedBackend)
                 val rawActualDesc = runCatchingNonCancellation { nativeGetBackendDescription() }
                     .getOrDefault(getActiveBackendDescription())
                 val actualDesc = formatBackendDescription(
@@ -1520,7 +1550,7 @@ class LlamaEngine private constructor(
                 CriticalLog.log("llama", "model ready: ${modelInfo.id} ($actualBackend)")
                 DebugLogBridge.dump(
                     "backend",
-                    "loaded: model=${modelInfo.id} probed=${getActiveBackend()} actual=$actualBackend ($actualDesc) repo=${modelInfo.msRepo ?: modelInfo.hfRepo ?: "local"} path=$pathToModel"
+                    "loaded: model=${modelInfo.id} probed=${getActiveBackend()} planned=$plannedBackend actual=$actualBackend ($actualDesc) repo=${modelInfo.msRepo ?: modelInfo.hfRepo ?: "local"} path=$pathToModel"
                 )
                 loadedBinding.publish(modelInfo)
                 loadedModelIsMoe = (modelInfo.expertsDirectory != null && actualBackend.isHexagonNpu)
@@ -1821,7 +1851,7 @@ class LlamaEngine private constructor(
         if (!nativeLoaded || _nativeCallTimedOut) return
         val spec = ResidualAdapterManager.adapterForModelId(modelInfo.id)
         val applicable = spec != null &&
-            ResidualAdapterManager.isApplicableModel(modelInfo, getActiveBackend())
+            ResidualAdapterManager.isApplicableModel(modelInfo, backendFor(modelInfo.id))
         if (!applicable || !isResidualAdapterEnabled(context, modelInfo.id)) {
             setResidualProjectionNative("", ResidualAdapterManager.DISABLED_SCALE)
             return

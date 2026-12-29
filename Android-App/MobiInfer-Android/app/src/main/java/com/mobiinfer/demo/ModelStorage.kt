@@ -453,6 +453,14 @@ object ModelStorage {
         return modelsExistInDir(bundle, model)
     }
 
+    /** Fast package-selection check. Download verification still owns the content digests. */
+    internal fun isLoadCandidate(dir: File, model: ModelInfo): Boolean {
+        val gguf = File(dir, model.ggufFileName)
+        if (!gguf.isFile || !gguf.canRead() || gguf.length() <= 0L) return false
+        if (model.ggufBytes?.let { it != gguf.length() } == true) return false
+        return model.missingRequiredMmprojFile(dir) == null && modelsExistInDir(dir, model)
+    }
+
     internal fun modelsExistInDir(dir: File, model: ModelInfo): Boolean {
         if (missingExpertFile(dir, model) != null) return false
         if (!File(dir, model.ggufFileName).exists()) return false

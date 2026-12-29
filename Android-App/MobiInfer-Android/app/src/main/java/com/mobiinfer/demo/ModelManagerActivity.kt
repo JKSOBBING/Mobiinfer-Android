@@ -1396,9 +1396,8 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     private fun updateMemoryBudgetVisibility() {
-        val isHexagonNpu = LlamaEngine.isBackendProbed() &&
-            LlamaEngine.getActiveBackend().isHexagonNpu
         val selectedModel = LlamaEngine.getSelectedModel(this)
+        val isHexagonNpu = LlamaEngine.isBackendProbed() && selectedModel.backend.isHexagonNpu
         val isMoe = isHexagonNpu &&
             selectedModel.expertsDirectory != null
         val elasticOn = LlamaEngine.isElasticResizeEnabled(this)
@@ -1430,7 +1429,8 @@ class ModelManagerActivity : AppCompatActivity() {
     /** Models belonging to the family currently shown for the active backend. */
     private fun modelsForMode(): List<ModelInfo> {
         if (!LlamaEngine.isBackendProbed()) return emptyList()
-        return ModelInfo.availableModelsFor(LlamaEngine.getActiveBackend()).filter { it.isImage == imageMode }
+        return ModelInfo.availableModelsFor(LlamaEngine.getActiveBackend())
+            .filter { it.isImage == imageMode }.map(LlamaEngine::installedVariant)
     }
 
     /** Selected model of the currently shown family, if any. */
@@ -2000,7 +2000,6 @@ class ModelManagerActivity : AppCompatActivity() {
         val probed = LlamaEngine.isBackendProbed()
         val activeBackend = LlamaEngine.getActiveBackend()
         val currentImageMode = imageMode
-        val loadedId = LlamaEngine.loadedModelId
         refreshStatesJob?.cancel()
         refreshStatesJob = lifecycleScope.launch {
             // Read local metadata off the UI thread. Leave catalog hashes for phase 2.
@@ -2010,16 +2009,19 @@ class ModelManagerActivity : AppCompatActivity() {
                 val states: Map<String, ModelRowUi>,
             )
             val fast = withContext(Dispatchers.IO) {
-                if (!currentImageMode) ScannedModelRegistry.refresh(applicationContext)
+                if (!currentImageMode) {
+                    ScannedModelRegistry.refresh(applicationContext)
+                    LlamaEngine.refreshInstalledWeights(applicationContext)
+                }
                 val resolvedModels = if (!probed) {
                     emptyList()
                 } else {
                     ModelInfo.availableModelsFor(
                         backend = activeBackend,
                         includeInstalledRetired = { retiredModel ->
-                            ModelStorage.hasAnyLocalFiles(applicationContext, retiredModel)
+                            ModelStorage.hasAnyLocalFiles(applicationContext, LlamaEngine.installedVariant(retiredModel))
                         }
-                    ).filter { it.isImage == currentImageMode }
+                    ).filter { it.isImage == currentImageMode }.map(LlamaEngine::installedVariant)
                 }
                 val initialStates = resolvedModels.associate { model ->
                     val ui = if (model.retired || model.isLocal) {
@@ -2055,7 +2057,7 @@ class ModelManagerActivity : AppCompatActivity() {
                                 }
                             }
                         }
-                    }.copy(running = loadedId == model.id)
+                    }.copy(running = LlamaEngine.hasLoadedWeights(model))
                     model.id to ui
                 }
                 val selected = LlamaEngine.getSelectedModel(applicationContext)
@@ -2100,6 +2102,7 @@ class ModelManagerActivity : AppCompatActivity() {
                     val seenFamilies = HashSet<String>()
                     for (model in fast.models) {
                         coroutineContext.ensureActive()
+                        if (!model.backend.isHexagonNpu) continue
                         val spec = ResidualAdapterManager.adapterForModelId(model.id) ?: continue
                         if (!seenFamilies.add(spec.key)) continue
                         val prefEnabled = LlamaEngine.isResidualAdapterEnabled(applicationContext, model.id)
@@ -2203,7 +2206,7 @@ class ModelManagerActivity : AppCompatActivity() {
         intent.removeExtra(ModelDownloadService.EXTRA_NOTIFICATION_ID)
         val status = ModelDownloadController.statusFor(modelId) as? ModelDownloadController.Status.Running
         if (notificationId == 0 || status?.canStop != true) return
-        val model = ModelInfo.findModelFor(modelId, LlamaEngine.getActiveBackend())
+        val model = ModelInfo.findModelFor(modelId, LlamaEngine.backendFor(modelId))
             ?: ModelInfo.ALL_KNOWN_MODELS.firstOrNull { it.id == modelId }
             ?: return
         confirmDownloadDiscard(model, notificationId)
@@ -2217,12 +2220,11 @@ class ModelManagerActivity : AppCompatActivity() {
     private fun confirmDownloadDiscard(model: ModelInfo, expectedNotificationId: Int = 0) {
         val status = ModelDownloadController.statusFor(model.id) as? ModelDownloadController.Status.Running
         if (status?.canStop == false) return
-        val backend = LlamaEngine.getActiveBackend()
         downloadStopDialog?.dismiss()
         downloadStopDialog = DownloadStopDialog.confirmDiscard(
             activity = this,
             modelName = ModelFamilyGroup.localizedDisplayName(this, model),
-            onDiscard = { ModelDownloadService.discard(this, model.id, expectedNotificationId, backend) },
+            onDiscard = { ModelDownloadService.discard(this, model, expectedNotificationId) },
         )
     }
 
@@ -2241,8 +2243,12 @@ class ModelManagerActivity : AppCompatActivity() {
                 // never starts downloading an HTP-tiled bundle before switching to the
                 // standard GGUF repository.
                 LlamaEngine.awaitBackendProbed()
-                val backend = LlamaEngine.getActiveBackend()
-                val resolved = ModelInfo.findModelFor(model.id, backend) ?: return@launch
+                val backend = LlamaEngine.backendFor(model.id)
+                val resolved = RuntimeModelCompatibility.transferTarget(model, backend)
+                if (resolved == null) {
+                    Toast.makeText(this@ModelManagerActivity, R.string.model_activation_variant, Toast.LENGTH_LONG).show()
+                    return@launch
+                }
                 if (isDestroyed || isFinishing) return@launch
 
                 when (val gate = CapabilityCardBinder.evaluateActionGate(evaluateModelCompatibility(resolved))) {
@@ -2300,8 +2306,10 @@ class ModelManagerActivity : AppCompatActivity() {
         ) return
         lifecycleScope.launch {
             try {
-                val activeBackend = LlamaEngine.getActiveBackend()
-                if (activeBackend != expectedBackend) {
+                val activeBackend = LlamaEngine.backendFor(resolved.id)
+                if (activeBackend != expectedBackend ||
+                    RuntimeModelCompatibility.transferTarget(resolved, activeBackend) == null
+                ) {
                     Toast.makeText(this@ModelManagerActivity, R.string.model_activation_variant, Toast.LENGTH_LONG).show()
                     return@launch
                 }
@@ -2372,7 +2380,7 @@ class ModelManagerActivity : AppCompatActivity() {
         acceptedWarning: CapabilityCardBinder.ActionGateDecision.SoftWarningConfirm?,
     ) {
         if (isDestroyed || isFinishing || ModelDownloadController.isRunning(id)) return
-        val backend = LlamaEngine.getActiveBackend()
+        val backend = LlamaEngine.backendFor(id)
         if (backend != expectedBackend) {
             Toast.makeText(this, R.string.model_activation_variant, Toast.LENGTH_LONG).show()
             return
@@ -2504,7 +2512,7 @@ class ModelManagerActivity : AppCompatActivity() {
                     ScannedModelRegistry.refresh(applicationContext)
                     true
                 } else {
-                    deleteCatalogFiles(model)
+                    deleteCatalogFiles(model).also { LlamaEngine.refreshInstalledWeights(applicationContext) }
                 }
                 val stillPresent = !model.isLocal && ModelStorage.hasAnyLocalFiles(applicationContext, model)
                 if ((model.retired || model.isLocal) && !stillPresent) {

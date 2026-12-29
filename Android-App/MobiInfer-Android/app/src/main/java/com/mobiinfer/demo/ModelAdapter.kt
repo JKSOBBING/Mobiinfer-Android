@@ -146,7 +146,7 @@ class ModelAdapter(
             val ui = states[activeTier.id] ?: ModelRowUi()
             val pillState = ModelCardUncensoredState.resolveVisualState(
                 model = activeTier,
-                backend = activeBackend,
+                backend = activeBackend?.let { activeTier.backend },
                 rowState = ui.state,
                 familyStates = residualAdapterStates,
             )
@@ -194,7 +194,7 @@ class ModelAdapter(
         holder.boundModelId?.let { boundHolders.remove(it, holder) }
         holder.boundModelId = activeTier.id
         holder.tvName.text = if (activeTier.isLocal) ModelFamilyGroup.localizedDisplayName(ctx, activeTier) else group.title
-        val badge = group.backendBadge
+        val badge = if (group.isMultiTier) activeTier.backendBadge else null
         if (badge != null) {
             holder.tvBackendBadge.text = badge
             holder.tvBackendBadge.visibility = View.VISIBLE
@@ -216,7 +216,7 @@ class ModelAdapter(
 
         val pillState = ModelCardUncensoredState.resolveVisualState(
             model = activeTier,
-            backend = activeBackend,
+            backend = activeBackend?.let { activeTier.backend },
             rowState = ui.state,
             familyStates = residualAdapterStates,
         )
